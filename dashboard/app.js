@@ -143,6 +143,7 @@
       else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
       else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
+      else if (key === 'rank') { av = a.rank; bv = b.rank; }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
@@ -196,12 +197,36 @@
   }
 
   function sortHeader(key, label) {
-    return el('th', { scope: 'col' },
-      el('button', { type: 'button', onclick: function () { if (state.sort === key) state.dir = -state.dir; else { state.sort = key; state.dir = -1; } render(); } },
+    var active = state.sort === key;
+    return el('th', { scope: 'col', 'aria-sort': active ? (state.dir < 0 ? 'descending' : 'ascending') : 'none' },
+      el('button', { type: 'button', 'aria-label': 'Sort by ' + label, onclick: function () { if (state.sort === key) state.dir = -state.dir; else { state.sort = key; state.dir = -1; } render(); } },
         label,
-        state.sort === key ? el('span', { 'aria-hidden': 'true', text: state.dir < 0 ? ' v' : ' ^' }) : null
+        active ? el('span', { 'aria-hidden': 'true', text: state.dir < 0 ? ' v' : ' ^' }) : null
       )
     );
+  }
+
+  function top10Chart(currentSlug) {
+    var list = (DATA.rows || []).slice().sort(function (a, b) {
+      var d = (b.implied_value_usd || 0) - (a.implied_value_usd || 0);
+      if (d) return d; return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
+    }).slice(0, 10);
+    if (list.length === 0) return el('p', { class: 'sub', text: 'No ranked protocols on this snapshot.' });
+    var max = list[0].implied_value_usd > 0 ? list[0].implied_value_usd : 1;
+    var items = list.map(function (r) {
+      var isCurrent = r.slug === currentSlug;
+      var pct = Math.max(3, Math.round(((r.implied_value_usd || 0) / max) * 100));
+      var bar = el('div', { class: 'track', role: 'img', 'aria-label': (r.name || r.slug) + ' implied value ' + fmtUsd(r.implied_value_usd) },
+        el('span', { class: 'fill', style: 'width:' + pct + '%' })
+      );
+      return el('li', { 'data-current': isCurrent ? 'true' : 'false' },
+        el('span', { class: 'rank num', text: String(r.rank) }),
+        bar,
+        el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) }),
+        el('span', { class: 'name', text: (r.name || r.slug) + (isCurrent ? ' (this protocol)' : '') })
+      );
+    });
+    return el('ol', { class: 'top10' }, items);
   }
 
   function boardTable() {
@@ -245,7 +270,7 @@
         el('table', null,
           el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. Select a row for its model and farm plan.' }),
           el('thead', null, el('tr', null,
-            sortHeader('implied', 'Rank'),
+            sortHeader('rank', 'Rank'),
             sortHeader('name', 'Protocol'),
             sortHeader('tvl', 'TVL'),
             sortHeader('growth', '7d'),
@@ -326,12 +351,19 @@
       el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(impliedOf(row, DATA.model)) + (impliedOf(row, DATA.model) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
+      el('h3', { text: 'Top 10 by implied value' }),
+      top10Chart(row.slug)
+    ));
+    dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
-      el('ol', { class: 'steps' }, steps.map(function (s) {
+      el('ol', { class: 'timeline' }, steps.map(function (s) {
         var at = s.indexOf(' Cost: ');
         var action = at >= 0 ? s.slice(0, at) : s;
         var tail = at >= 0 ? s.slice(at + 1) : '';
-        return el('li', null, el('b', { text: action }), el('span', { class: 'cost', text: tail }));
+        return el('li', null,
+          el('span', { class: 'step-title', text: action }),
+          el('span', { class: 'step-meta', text: tail.replace(/^Cost:\s*/, 'Cost: ').replace(/\.\s*Time:\s*/, '  Time: ').replace(/\.$/, '') })
+        );
       }))
     ));
     if (typeof dialog.showModal === 'function') {
