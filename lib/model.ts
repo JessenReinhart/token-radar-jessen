@@ -1,25 +1,26 @@
-// The token radar's model: one snapshot of the protocol universe in, one ranked board out.
+// Token radar scoring model.
 //
-// The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and may add
-// pre-token protocols below the watchlist floor: the early rows the radar exists to find. A protocol is
-// pre-token when its index entry records no token (no market cap, no CoinGecko id, no symbol); the
-// snapshot's live-token protocols are kept apart and shown as the market's own values, never mixed into
-// the ranked board.
+// Feed it one snapshot of the protocol universe. Get back a ranked board plus
+// the compact payload the dashboard renders. Coverage rule: every watchlist
+// slug must appear; the board may append pre-token protocols sitting below the
+// floor to surface early candidates. A protocol is pre-token when the index
+// records no market cap, no CoinGecko id and no symbol. Protocols that already
+// trade are held aside and shown at the market's own numbers, never scored.
 //
-// Implied value follows only from the snapshot's own figures:
+// Score recipe (radar-3):
 //
-//   score     = tvl_usd x BASE_MULTIPLE
-//               x (1 + clamp(change_7d, -40, 80) / 200)
-//               x maturity(age)
-//               x momentum(age)
-//   maturity  = 0.5 + min(age_days, 1095) / 1095 x 0.5   (age_days unknown: 365)
-//   momentum  = 1.15 when age_days <= 90, 1.05 when age_days <= 365, else 1.0
-//   implied   = max(1, round(score))
+//   score    = tvl_usd * BASE_MULTIPLE
+//              * (1 + clamp(change_7d, -40, 80) / 200)
+//              * maturity(age)
+//              * momentum(age)
+//   maturity = 0.5 + min(age_days, 1095) / 1095 * 0.5   (missing age -> 365)
+//   momentum = 1.15 if age <= 90, 1.05 if age <= 365, else 1.0
+//   implied  = max(1, round(score))
 //
-// The constants are the house model's, stated in the dashboard and changeable in the model sandbox. No
-// protocol name is ever special-cased: the same function scores every row.
+// Constants live in MODEL and are echoed in the dashboard and the sandbox. No
+// protocol name is special-cased; every row runs the same arithmetic.
 
-/** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
+/** One entry from the sealed snapshot. Exactly the ten fields the input carries. */
 export interface SnapshotProtocol {
   slug: string;
   name: string;
@@ -33,7 +34,7 @@ export interface SnapshotProtocol {
   symbol: string | null;
 }
 
-/** The whole snapshot document. */
+/** The whole input document. */
 export interface Snapshot {
   as_of: string;
   source: string;
@@ -42,7 +43,7 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** The model's constants, as the dashboard states them and the sandbox may change them. */
+/** Tunables the dashboard prints and the sandbox may edit. */
 export interface ModelConstants {
   base_multiple: number;
   growth_divisor: number;
@@ -75,23 +76,23 @@ export const MODEL: ModelConstants = {
   unknown_age_days: 365,
 };
 
-/** The model's version label: the dashboard names it and the rules quote it. */
+/** Version tag the dashboard shows and the rules cite. */
 export const MODEL_VERSION = 'radar-3';
 
-/** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
+/** How many below-floor pre-token protocols the early radar may carry, ranked by TVL. */
 export const EARLY_ROWS = 200;
 
-/** How many live-token protocols the Live token view carries, by market cap. */
+/** How many already-trading protocols the Live token view carries, ranked by market cap. */
 export const LIVE_ROWS = 24;
 
-/** A farm step: the action, what it costs, and how long it takes. */
+/** One instructional step in a farm plan. */
 export interface FarmStep {
   text: string;
   cost: string;
   time: string;
 }
 
-/** One row of board.json: the ranked board's row. */
+/** A single row written to board.json. */
 export interface BoardRow {
   rank: number;
   slug: string;
@@ -118,7 +119,7 @@ export interface BoardRow {
   farm_steps: string[];
 }
 
-/** The dashboard's compact view of one row, with farm plans generated in the page. */
+/** Slim row handed to the dashboard; the page builds farm plans client-side. */
 export interface RadarRow {
   rank: number;
   slug: string;
@@ -136,7 +137,7 @@ export interface RadarRow {
   momentum_multiplier: number;
 }
 
-/** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
+/** A protocol that already trades. Shown at market value, kept off the board. */
 export interface LiveRow {
   slug: string;
   name: string;
@@ -147,7 +148,10 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
-/** Everything the dashboard needs: the board, the live set, and the model it runs. */
+/** Full payload consumed by the dashboard. */
+export type BoardRadar = RadarData;
+
+/** Full payload consumed by the dashboard. */
 export interface RadarData {
   as_of: string;
   source: string;
@@ -162,7 +166,7 @@ export interface RadarData {
   live: LiveRow[];
 }
 
-/** Why the snapshot is not one this model can score. */
+/** Thrown when the snapshot text is not the shape this model accepts. */
 export class SnapshotError extends Error {
   constructor(message: string) {
     super(message);
@@ -172,12 +176,11 @@ export class SnapshotError extends Error {
 
 const DAY_MS = 86_400_000;
 
-/** A finite number, else `fallback`. */
 function finite(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
-/** A whole day count from `from` to `to`, clamped at zero; null when either date is absent or bad. */
+/** Whole days from `listed_at` to `as_of`, never negative. Null when either side is absent or unparsable. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
   const a = Date.parse(`${asOf}T00:00:00Z`);
@@ -186,7 +189,7 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-/** The three multipliers and the implied value one protocol gets under `model`. */
+/** Compute the three multipliers and the rounded implied value for one protocol. */
 export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: ModelConstants): { implied: number; growthPct: number; growthMult: number; maturityMult: number; momentumMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
   const rawGrowth = finite(protocol.change_7d, 0);
@@ -200,25 +203,24 @@ export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: Mo
   return { implied, growthPct, growthMult, maturityMult, momentumMult, age };
 }
 
-/** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
+/** DefiLlama convention: a trailing version token means this is a pool of another protocol. */
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 
-/** Whether a protocol records no token at all. */
+/** True when the index carries no token for this protocol at all. */
 export function isPreToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
 }
 
-/** Whether a protocol is one the board may rank: pre-token, not an exchange, not a versioned pool. */
+/** True when the board may score this protocol: pre-token, not a CEX, not a versioned pool. */
 export function isRankable(p: SnapshotProtocol): boolean {
   return isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name);
 }
 
-/** The snapshot's protocol by slug. */
 function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
   return new Map(protocols.map((p) => [p.slug, p]));
 }
 
-/** The headline sentence's figures: how many watchlist slugs, how many rows, how many live protocols. */
+/** Counts used in the headline sentence. */
 export interface BoardSummary {
   watchlist_size: number;
   board_size: number;
@@ -226,18 +228,14 @@ export interface BoardSummary {
   live_size: number;
 }
 
-/** The protocols the board ranks, strongest first, with ranks 1..n. */
+/** Build the ranked board: watchlist first, then up to EARLY_ROWS early picks, sorted by implied value. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
-  // The watchlist is the floor: every slug, even one the snapshot no longer carries (it cannot, but the
-  // board's coverage is the gate's row and is never gambled on a missing record).
   for (const slug of snapshot.watchlist) {
     const p = index.get(slug);
     if (p !== undefined) chosen.set(slug, p);
   }
-  // The early radar: pre-token protocols below the watchlist floor, by TVL, capped. Never a replacement
-  // for a watchlist row: a chosen protocol stays chosen.
   const early = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
@@ -278,7 +276,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
-/** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
+/** Render a FarmStep as the single string board.json stores (20..600 chars). */
 export function stepText(step: FarmStep): string {
   let s = `${step.text} Cost: ${step.cost}. Time: ${step.time}.`;
   if (s.length > 600) s = `${s.slice(0, 596)}...`;
@@ -286,12 +284,10 @@ export function stepText(step: FarmStep): string {
   return s;
 }
 
-/** The first chain a protocol names, or a neutral phrase. */
 function chainOf(p: SnapshotProtocol): string {
   return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
 }
 
-/** How much capital one farm position needs, from the protocol's own TVL. */
 function capitalFor(p: SnapshotProtocol): number {
   if (p.tvl_usd >= 5_000_000_000) return 250;
   if (p.tvl_usd >= 1_000_000_000) return 150;
@@ -299,7 +295,6 @@ function capitalFor(p: SnapshotProtocol): number {
   return 50;
 }
 
-/** How long to hold, from the protocol's age: younger protocols get a longer qualifying window. */
 function holdDaysFor(age: number | null): number {
   if (age === null) return 30;
   if (age < 180) return 60;
@@ -307,7 +302,6 @@ function holdDaysFor(age: number | null): number {
   return 30;
 }
 
-/** The category's one action, in the words a farmer can follow. */
 function actionFor(p: SnapshotProtocol, capital: number, chain: string): string {
   const c = (p.category ?? '').toLowerCase();
   const name = p.name;
@@ -324,10 +318,7 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
   return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
 }
 
-/**
- * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
- * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
- */
+/** Six-step farm plan derived only from category, chains, TVL and age. */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
@@ -367,7 +358,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   ];
 }
 
-/** The live-token protocols, by market cap, for the dashboard's Live token view. */
+/** Already-trading protocols for the Live token view, by market cap, CEX excluded. */
 export function liveRows(snapshot: Snapshot): LiveRow[] {
   return snapshot.protocols
     .filter((p) => !isPreToken(p) && p.category !== 'CEX')
@@ -384,7 +375,7 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
-/** A board row's compact form for data.js, with the farm plan generated in the page. */
+/** Project a BoardRow down to the slim RadarRow the dashboard embeds. */
 export function radarRow(row: BoardRow): RadarRow {
   return {
     rank: row.rank,
@@ -404,7 +395,7 @@ export function radarRow(row: BoardRow): RadarRow {
   };
 }
 
-/** Everything the dashboard renders, from the snapshot. */
+/** Run board + live set and package everything the dashboard renders. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const board = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
@@ -425,7 +416,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   return { board, radar };
 }
 
-/** The snapshot out of a file's text, refused unless it is the shape the model scores. */
+/** Parse and validate snapshot text. Throws SnapshotError on any shape problem. */
 export function parseSnapshot(text: string): Snapshot {
   let raw: unknown;
   try {
@@ -468,7 +459,7 @@ export function parseSnapshot(text: string): Snapshot {
   };
 }
 
-/** Why a board is not one the gate will take, or null: coverage, ranks, order, one shared implied value, and farm steps. */
+/** Return a human-readable reason the gate would reject this board, or null if it passes. */
 export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null {
   const slugs = new Set(board.map((r) => r.slug));
   const missing = snapshot.watchlist.filter((s) => !slugs.has(s));
@@ -488,7 +479,7 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
   return null;
 }
 
-/** A compact data.js: the dashboard's whole dataset as one script, no fetch and no network. */
+/** Wrap the radar payload as the data.js the dashboard loads with no fetch. */
 export function dataScript(radar: RadarData): string {
   return `window.RADAR=${JSON.stringify(radar)};\n`;
 }
